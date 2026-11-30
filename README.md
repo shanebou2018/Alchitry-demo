@@ -82,6 +82,28 @@ The `clock/` folder holds a 24-hour clock. Open
 Time comes from the board's 100MHz oscillator, so expect a few seconds of
 drift per day, and the time is lost when the board loses power.
 
+### Setting the clock from your PC
+
+With the clock loaded and the board plugged in over USB, run:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File ".\clock\sync-clock.ps1"
+```
+
+It finds the board's serial port, waits for the start of the next second and
+sends your PC's time, so the clock lines up to within a few milliseconds.
+Add `-Every 30` to keep it running and re-sync every 30 minutes, or
+`-Port COM4` to pick the port yourself.
+
+The message format is simple if you want to send it from another program:
+`T` + `HHMMSS` + newline (for example `T143005`) at 1,000,000 baud, 8N1.
+The clock replies `K` when it accepts the time, or `E` for a bad message.
+
+Note: Alchitry Labs reports "failed to meet timing" for this project. That
+comes from Synplify's early estimate of Alchitry's own `uart_rx`/`uart_tx`
+components (their Hello World template gets the same message); the final
+post-route timing is about 170MHz, well above the 100MHz needed.
+
 ## Customizing
 
 - Change the `period_row.d[...]` values in the speed table in

@@ -19,6 +19,18 @@
             },
             {
                 "file": {
+                    "type": "Component",
+                    "path": "Interfaces/uart_rx.luc"
+                }
+            },
+            {
+                "file": {
+                    "type": "Component",
+                    "path": "Interfaces/uart_tx.luc"
+                }
+            },
+            {
+                "file": {
                     "type": "DiskFile",
                     "path": "source/seven_seg.luc"
                 }
