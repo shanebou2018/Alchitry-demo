@@ -94,9 +94,10 @@ It finds the board's serial port, waits for the start of the next second and
 sends your PC's time, so the clock lines up to within a few milliseconds.
 Use `-Port COM4` to pick the port yourself.
 
-With `-Every 30` it keeps running in the background instead: it checks for
-the board once a minute, syncs as soon as the board is plugged in, and
-re-syncs every 30 minutes while it stays plugged in.
+With `-Every 30` it keeps running in the background instead: every 10 seconds
+it asks the clock whether its time is set, syncs as soon as the clock says it
+isn't (after being plugged in, or after the reset button), and re-syncs every
+30 minutes. It logs what it does to `%LOCALAPPDATA%\AlchitryClockSync\sync.log`.
 
 To start that automatically when you log in to Windows, register it as a
 scheduled task (runs as your user, hidden, no admin needed):
@@ -105,7 +106,7 @@ scheduled task (runs as your user, hidden, no admin needed):
 $script = (Resolve-Path ".\clock\sync-clock.ps1").Path
 $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$script`" -Every 30"
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
-$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)
 Register-ScheduledTask -TaskName "Alchitry Clock Sync" -Action $action -Trigger $trigger -Settings $settings
 ```
 
@@ -113,9 +114,18 @@ Remove it again with `Unregister-ScheduledTask -TaskName "Alchitry Clock Sync"`.
 If the task is running, Alchitry Labs can still program the board, since
 programming uses the board's other USB port.
 
-The message format is simple if you want to send it from another program:
-`T` + `HHMMSS` + newline (for example `T143005`) at 1,000,000 baud, 8N1.
-The clock replies `K` when it accepts the time, or `E` for a bad message.
+The serial commands are simple if you want to use them from another program
+(1,000,000 baud, 8N1):
+
+| Send | Clock replies | Meaning |
+|---|---|---|
+| `T` + `HHMMSS` + newline, e.g. `T143005` | `K` or `E` | Set the time (`E` = bad message, e.g. 25:00:00) |
+| `?` | `S` or `U` | Is the time set? `U` = not since power-up or reset |
+| `R` | e.g. `143005S` | Read back the current time plus the S/U flag |
+
+Note: one Synplify quirk turned up while building this. Writing the "time is
+set" flag as `is_set.d = 1` inside an `if` produced a flip-flop that didn't
+hold its value, so the flag is written as `is_set.d = is_set.q | set_go.q`.
 
 Note: Alchitry Labs reports "failed to meet timing" for this project. That
 comes from Synplify's early estimate of Alchitry's own `uart_rx`/`uart_tx`

@@ -13,6 +13,8 @@
 //   send "T" + HHMMSS + newline, e.g. "T143005\n". The clock sets that time
 //   and starts the second the moment the newline arrives, then replies
 //   "K" (OK) or "E" (bad message, e.g. 25:00:00). clock/sync-clock.ps1 does this.
+//   Sending "?" asks whether the time has been set: the clock replies "S" if
+//   it has, or "U" if not since power-up or the reset button.
 //
 // Time is counted from the board's 100MHz oscillator, so expect a few
 // seconds of drift per day, and the time is lost when power is removed.
@@ -72,6 +74,7 @@ module alchitry_top (
         dff rx_digit[6][4]      // [0]=hour tens ... [5]=second ones
         dff rx_valid            // received digits form a real time (checked ahead)
         dff rx_hour[5]          // received hour as a binary 0-23 (computed ahead)
+        dff snap[7][8]          // "R" readback: HHMMSS + S/U as ASCII
 
         .rst(rst) {
             dff tick_pre[10]    // counts 1024 clocks
@@ -92,6 +95,8 @@ module alchitry_top (
             uart_tx uart_tx(#BAUD(1_000_000), #CLK_FREQ(100_000_000))
             dff rx_idx[3]       // 0 = waiting for "T", 1-6 = next digit, 7 = waiting for newline
             dff set_go          // apply the received time this cycle
+            dff is_set          // time has been set from the PC since power-up/reset
+            dff tx_idx[3]       // "R" readback: next character to send (0 = idle)
 
             // ---- 1 second timebase: 100MHz / 10000 / 10000 ----
             dff div_a[14]       // 0-9999, wraps 10000 times a second
@@ -282,6 +287,20 @@ module alchitry_top (
                 hour.d = hour.q - 1
         }
 
+        // hours as two digits, leading zero blanked
+        if (hour.q >= 20) {
+            hour_tens = 2
+            hour_ones = hour.q - 20
+        } else {
+            if (hour.q >= 10) {
+                hour_tens = 1
+                hour_ones = hour.q - 10
+            } else {
+                hour_tens = BLANK
+                hour_ones = hour.q[3:0]
+            }
+        }
+
         // ---------------- time set from the PC ----------------
         // Check the received digits ahead of time: they arrive ~10us apart,
         // so these registers are ready long before the newline comes in.
@@ -297,9 +316,36 @@ module alchitry_top (
         uart_tx.data = "K"
         set_go.d = 0
 
+        // "R" readback: send the 7 snapshot characters one at a time
+        if (tx_idx.q != 0 && !uart_tx.busy) {
+            uart_tx.data = snap.q[tx_idx.q - 1]
+            uart_tx.new_data = 1
+            if (tx_idx.q == 7)
+                tx_idx.d = 0
+            else
+                tx_idx.d = tx_idx.q + 1
+        }
+
         if (uart_rx.new_data) {
             if (uart_rx.data == "T") {
                 rx_idx.d = 1                // start of a new message
+            } else if (uart_rx.data == "?") {
+                // status query: "S" = set from the PC, "U" = not set since
+                // power-up or reset (the PC script then syncs it)
+                rx_idx.d = 0
+                uart_tx.data = is_set.q ? "S" : "U"
+                uart_tx.new_data = 1
+            } else if (uart_rx.data == "R") {
+                // readback: snapshot the time as "HHMMSS" plus "S"/"U", then send it
+                rx_idx.d = 0
+                snap.d[0] = c{4h3, hour_tens == BLANK ? 4h0 : hour_tens}
+                snap.d[1] = c{4h3, hour_ones}
+                snap.d[2] = c{5b00110, min_tens.q}
+                snap.d[3] = c{4h3, min_ones.q}
+                snap.d[4] = c{5b00110, sec_tens.q}
+                snap.d[5] = c{4h3, sec_ones.q}
+                snap.d[6] = is_set.q ? "S" : "U"
+                tx_idx.d = 1
             } else {
                 if (rx_idx.q >= 1 && rx_idx.q <= 6) {
                     if (uart_rx.data >= "0" && uart_rx.data <= "9") {
@@ -325,6 +371,10 @@ module alchitry_top (
 
         // Apply the received time. This comes last so it wins over the running
         // clock and the buttons, and it restarts the current second right now.
+        // written as an explicit OR: when it was "is_set.d = 1" inside the if,
+        // Synplify built a flip-flop that just copied set_go (no hold)
+        is_set.d = is_set.q | set_go.q
+
         if (set_go.q) {
             hour.d = rx_hour.q
             min_tens.d = rx_digit.q[2][2:0]
@@ -379,20 +429,6 @@ module alchitry_top (
         io_led[0] = bar.q[7:0]
         io_led[1] = bar.q[15:8]
         io_led[2] = bar.q[23:16]
-
-        // hours as two digits, leading zero blanked
-        if (hour.q >= 20) {
-            hour_tens = 2
-            hour_ones = hour.q - 20
-        } else {
-            if (hour.q >= 10) {
-                hour_tens = 1
-                hour_ones = hour.q - 10
-            } else {
-                hour_tens = BLANK
-                hour_ones = hour.q[3:0]
-            }
-        }
 
         // one digit at a time, ~655us each: HH.MM
         dp = 0
