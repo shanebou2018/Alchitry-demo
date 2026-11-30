@@ -11,95 +11,474 @@ module alchitry_top (
     input io_dip[3][8]      // DIP switches on IO Shield
 ) {
 
-    sig rst              // reset signal
-    sig idx[5]            // bit tapped from the free-running counter, sets the chase speed
-    sig step               // one-cycle pulse that advances the chase by one LED
-    sig chase_bus[24]       // flattened one-hot chase position
+    // where each button sits on the Io board
+    const UP = 0
+    const CENTER = 1
+    const DOWN = 2
+    const LEFT = 3
+    const RIGHT = 4
+
+    const MAX_TAIL = 23     // tail length runs 0-23 (speed runs 0-99)
+    const BLANK = 15        // seven_seg shows nothing for values over 9
+
+    sig rst                 // reset signal
+    sig clicked[5]          // one-cycle pulse when a button is first pressed
+    sig next[24]            // where the head moves to on this step
+    sig glow[24]            // LED pattern: head plus fading tail
+    sig tail_tens[4]        // tail length split into decimal digits
+    sig tail_ones[4]
 
     .clk(clk) {
         // The reset conditioner is used to synchronize the reset signal to the FPGA
         // clock. This ensures the entire FPGA comes out of reset at the same time.
         reset_conditioner reset_cond
 
-        edge_detector up_edge(#RISE(1), #FALL(0))
-        edge_detector down_edge(#RISE(1), #FALL(0))
-        edge_detector dir_edge(#RISE(1), #FALL(0))
+        // Power-on reset. The iCE40 ignores flip-flop initial values and starts
+        // every flip-flop at 0, so reset_conditioner never asserts reset at
+        // power-up. This counter starts at 0 and holds reset for 8 clocks.
+        dff por_ctr[4]
+        dff rst_q               // registered reset, so the big reset fan-out starts at a flip-flop
 
-        button_conditioner btn_up(#CLK_FREQ(100000000))
-        button_conditioner btn_down(#CLK_FREQ(100000000))
-        button_conditioner btn_dir(#CLK_FREQ(100000000))
+        // Registers that don't need a reset. Keeping them out of the reset
+        // block keeps the reset net small enough for 100MHz.
+        dff step_pre[14]        // 16384 clocks = ~0.16ms per step_tick
+        dff period_row[10][12]  // the 10 periods for the current tens digit
+        dff period[12]          // step_ticks per LED move for the current speed
+        dff trail[23][24]       // where the head was 1-23 moves ago
+        dff pwm[6]              // brightness slot (0-63) for the fading tail
+        dff tail_gt[23]         // is tail longer than i? (tail LED i in use)
+        dff lit[23]             // is tail LED i on during this PWM slot?
+        dff glow_q[24]          // registered LED output
+
+        // Button debouncing. The stock button_conditioner uses one long 21-bit
+        // counter per button, which is too slow for 100MHz on the Cu's iCE40.
+        // Instead, a shared tick from two short counters samples the buttons
+        // every ~10ms, and a button only changes state when two samples agree.
+        dff btn_sync1[5]        // two-flop synchronizer for the raw buttons
+        dff btn_sync2[5]
 
         .rst(rst) {
-            dff free_ctr[27]        // free-running counter, taps of it set the chase speed
-            dff tap_prev              // previous value of the tapped bit, for edge detection
-            dff speed[3](#INIT(3))     // chase speed level: 0 (slow) to 7 (fast)
-            dff pos[5]                   // current lit LED position: 0 to 23
-            dff dir                        // 0 = moving up the strip, 1 = moving down
+            dff tick_pre[10]    // counts 1024 clocks
+            dff tick_ctr[10]    // counts 1024 x tick_pre wraps = ~10.5ms
+            dff tick            // one-cycle pulse every ~10.5ms
+            dff last_sample[5]  // button sample from the previous tick
+            dff pressed[5]      // debounced button levels
+            dff pressed_prev[5] // last cycle's debounced levels, for press detection
+
+            // hold-to-repeat for the four adjust buttons
+            button_repeat rep_up
+            button_repeat rep_center
+            button_repeat rep_left
+            button_repeat rep_right
+
+            dff step_tick       // one-cycle pulse every ~0.16ms
+            dff step_ctr[12]    // counts down step_ticks until the next move
+            dff step_q          // one-cycle pulse: move the head now
+
+            // speed 0-99, kept as two decimal digits so it can go straight
+            // to the display. Starts at 27 (~160ms per LED).
+            dff speed_tens[4](#INIT(2))
+            dff speed_ones[4](#INIT(7))
+            dff tail[5](#INIT(3))       // tail length: 0 to 23 LEDs
+
+            // limit checks, registered a cycle early to keep the +/-1 logic fast
+            // (button pulses are at least 30ms apart, so a 1-cycle-old flag is fine)
+            dff speed_max
+            dff speed_min
+            dff tail_max
+            dff tail_min
+            dff speed_inc       // registered "count speed up" request
+            dff speed_dec       // registered "count speed down" request
+            dff ones_is_9
+            dff ones_is_0
+
+            dff chase[24](#INIT(1))     // one-hot head position
+            dff dir                     // 0 = moving up the strip, 1 = moving down
         }
     }
 
-    decoder pos_dec(#WIDTH(5)) // turns pos into a one-hot vector
-    seven_seg speed_seg          // shows the current speed level
+    seven_seg digit_seg     // turns a 0-9 value into segments
 
     always {
         reset_cond.in = ~rst_n  // input raw inverted reset signal
-        rst = reset_cond.out    // conditioned reset
+        if (!por_ctr.q[3])
+            por_ctr.d = por_ctr.q + 1
+        rst_q.d = reset_cond.out | !por_ctr.q[3] // reset button, or still powering up
+        rst = rst_q.q
 
         led = c{3b0, io_button} // raw button state on the onboard LEDs
 
         usb_tx = usb_rx         // loop serial port
 
-        // debounce the buttons and turn presses into single-cycle pulses
-        btn_up.in = io_button[0]
-        btn_down.in = io_button[1]
-        btn_dir.in = io_button[2]
+        // ---------------- buttons ----------------
+        btn_sync1.d = io_button
+        btn_sync2.d = btn_sync1.q
 
-        up_edge.in = btn_up.out
-        down_edge.in = btn_down.out
-        dir_edge.in = btn_dir.out
+        tick.d = 0
+        tick_pre.d = tick_pre.q + 1
+        if (tick_pre.q == 1023) {
+            tick_ctr.d = tick_ctr.q + 1
+            if (tick_ctr.q == 1023)
+                tick.d = 1
+        }
 
-        // button 0 speeds the chase up, button 1 slows it down
-        if (up_edge.out && speed.q != 7)
-            speed.d = speed.q + 1
-        if (down_edge.out && speed.q != 0)
-            speed.d = speed.q - 1
+        if (tick.q) {
+            last_sample.d = btn_sync2.q
+            // each button takes the new sample only if it matches the last one
+            pressed.d = (pressed.q & (btn_sync2.q | last_sample.q)) |
+                        (btn_sync2.q & last_sample.q)
+        }
 
-        // button 2 reverses the direction of travel
-        if (dir_edge.out)
-            dir.d = ~dir.q
+        pressed_prev.d = pressed.q
+        clicked = pressed.q & ~pressed_prev.q
 
-        free_ctr.d = free_ctr.q + 1 // keep the free-running counter running
+        rep_up.pressed = pressed.q[UP]
+        rep_center.pressed = pressed.q[CENTER]
+        rep_left.pressed = pressed.q[LEFT]
+        rep_right.pressed = pressed.q[RIGHT]
+        rep_up.tick = tick.q
+        rep_center.tick = tick.q
+        rep_left.tick = tick.q
+        rep_right.tick = tick.q
 
-        // pick a bit out of the free-running counter based on the speed level;
-        // a higher speed picks a faster toggling (lower) bit
-        idx = 26 - speed.q
-        tap_prev.d = free_ctr.q[idx]
-        step = free_ctr.q[idx] && !tap_prev.q // rising edge on the tapped bit
+        speed_max.d = speed_tens.q == 9 && speed_ones.q == 9
+        speed_min.d = speed_tens.q == 0 && speed_ones.q == 0
+        tail_max.d = tail.q == MAX_TAIL
+        tail_min.d = tail.q == 0
 
-        // advance the lit LED, bouncing off both ends of the strip
-        if (step) {
-            if (dir.q == 0) {
-                if (pos.q == 23)
-                    dir.d = 1
-                else
-                    pos.d = pos.q + 1
+        speed_inc.d = rep_up.fire && !speed_max.q
+        speed_dec.d = rep_center.fire && !speed_min.q
+        ones_is_9.d = speed_ones.q == 9
+        ones_is_0.d = speed_ones.q == 0
+
+        // Up speeds the chase up (decimal count up)
+        if (speed_inc.q) {
+            if (ones_is_9.q) {
+                speed_ones.d = 0
+                speed_tens.d = speed_tens.q + 1
             } else {
-                if (pos.q == 0)
-                    dir.d = 0
-                else
-                    pos.d = pos.q - 1
+                speed_ones.d = speed_ones.q + 1
             }
         }
 
-        pos_dec.in = pos.q
-        chase_bus = pos_dec.out[23:0]
+        // Center slows it down (decimal count down)
+        if (speed_dec.q) {
+            if (ones_is_0.q) {
+                speed_ones.d = 9
+                speed_tens.d = speed_tens.q - 1
+            } else {
+                speed_ones.d = speed_ones.q - 1
+            }
+        }
 
-        io_led[0] = chase_bus[7:0]   // connect the chase to the Io LEDs
-        io_led[1] = chase_bus[15:8]
-        io_led[2] = chase_bus[23:16]
+        // Left grows the tail, Right shrinks it
+        if (rep_left.fire && !tail_max.q)
+            tail.d = tail.q + 1
+        if (rep_right.fire && !tail_min.q)
+            tail.d = tail.q - 1
 
-        speed_seg.char = c{1b0, speed.q}
-        io_segment = ~speed_seg.segs // connect segments to the driver
-        io_select = ~4b0001          // light only the first digit
+        // Down reverses the direction of travel (no repeat)
+        if (clicked[DOWN])
+            dir.d = ~dir.q
+
+        // ---------------- step timing ----------------
+        // time per LED move, in ~0.16ms step_ticks. Speeds 0-99 run from 600ms
+        // down to 5ms per LED, each level about 5% faster than the one before.
+        // Looked up in two registered stages to keep each clock cycle short.
+        // stage 1: tens digit selects a row of 10 periods
+        case (speed_tens.q) {
+            0:
+                period_row.d[0] = 3661
+                period_row.d[1] = 3488
+                period_row.d[2] = 3324
+                period_row.d[3] = 3167
+                period_row.d[4] = 3017
+                period_row.d[5] = 2875
+                period_row.d[6] = 2739
+                period_row.d[7] = 2609
+                period_row.d[8] = 2486
+                period_row.d[9] = 2369
+            1:
+                period_row.d[0] = 2257
+                period_row.d[1] = 2150
+                period_row.d[2] = 2049
+                period_row.d[3] = 1952
+                period_row.d[4] = 1860
+                period_row.d[5] = 1772
+                period_row.d[6] = 1688
+                period_row.d[7] = 1609
+                period_row.d[8] = 1533
+                period_row.d[9] = 1460
+            2:
+                period_row.d[0] = 1391
+                period_row.d[1] = 1325
+                period_row.d[2] = 1263
+                period_row.d[3] = 1203
+                period_row.d[4] = 1146
+                period_row.d[5] = 1092
+                period_row.d[6] = 1041
+                period_row.d[7] = 991
+                period_row.d[8] = 945
+                period_row.d[9] = 900
+            3:
+                period_row.d[0] = 857
+                period_row.d[1] = 817
+                period_row.d[2] = 778
+                period_row.d[3] = 741
+                period_row.d[4] = 706
+                period_row.d[5] = 673
+                period_row.d[6] = 641
+                period_row.d[7] = 611
+                period_row.d[8] = 582
+                period_row.d[9] = 554
+            4:
+                period_row.d[0] = 528
+                period_row.d[1] = 503
+                period_row.d[2] = 479
+                period_row.d[3] = 457
+                period_row.d[4] = 435
+                period_row.d[5] = 415
+                period_row.d[6] = 395
+                period_row.d[7] = 376
+                period_row.d[8] = 358
+                period_row.d[9] = 341
+            5:
+                period_row.d[0] = 325
+                period_row.d[1] = 310
+                period_row.d[2] = 295
+                period_row.d[3] = 281
+                period_row.d[4] = 268
+                period_row.d[5] = 255
+                period_row.d[6] = 243
+                period_row.d[7] = 232
+                period_row.d[8] = 221
+                period_row.d[9] = 210
+            6:
+                period_row.d[0] = 200
+                period_row.d[1] = 191
+                period_row.d[2] = 182
+                period_row.d[3] = 173
+                period_row.d[4] = 165
+                period_row.d[5] = 157
+                period_row.d[6] = 150
+                period_row.d[7] = 142
+                period_row.d[8] = 136
+                period_row.d[9] = 129
+            7:
+                period_row.d[0] = 123
+                period_row.d[1] = 117
+                period_row.d[2] = 112
+                period_row.d[3] = 106
+                period_row.d[4] = 101
+                period_row.d[5] = 96
+                period_row.d[6] = 92
+                period_row.d[7] = 87
+                period_row.d[8] = 83
+                period_row.d[9] = 79
+            8:
+                period_row.d[0] = 75
+                period_row.d[1] = 72
+                period_row.d[2] = 68
+                period_row.d[3] = 65
+                period_row.d[4] = 62
+                period_row.d[5] = 59
+                period_row.d[6] = 56
+                period_row.d[7] = 54
+                period_row.d[8] = 51
+                period_row.d[9] = 48
+            9:
+                period_row.d[0] = 46
+                period_row.d[1] = 44
+                period_row.d[2] = 42
+                period_row.d[3] = 40
+                period_row.d[4] = 38
+                period_row.d[5] = 36
+                period_row.d[6] = 34
+                period_row.d[7] = 33
+                period_row.d[8] = 31
+                period_row.d[9] = 30
+            default:
+                period_row.d[0] = 30
+        }
+        // stage 2: ones digit picks the value from that row
+        period.d = period_row.q[speed_ones.q]
+
+        step_pre.d = step_pre.q + 1
+        step_tick.d = step_pre.q == 14h3FFF
+
+        step_q.d = 0
+        if (step_tick.q) {
+            if (step_ctr.q == 0) {
+                step_ctr.d = period.q
+                step_q.d = 1
+            } else {
+                step_ctr.d = step_ctr.q - 1
+            }
+        }
+
+        // ---------------- movement ----------------
+        // move the head one LED; at either end, turn around and move back
+        if (dir.q == 0) {
+            if (chase.q[23])
+                next = c{1b0, chase.q[23:1]}
+            else
+                next = c{chase.q[22:0], 1b0}
+        } else {
+            if (chase.q[0])
+                next = c{chase.q[22:0], 1b0}
+            else
+                next = c{1b0, chase.q[23:1]}
+        }
+
+        if (step_q.q) {
+            chase.d = next
+            if (dir.q == 0 && chase.q[23])
+                dir.d = 1
+            if (dir.q == 1 && chase.q[0])
+                dir.d = 0
+
+            // the tail remembers where the head has been
+            trail.d[0] = chase.q
+            trail.d[1] = trail.q[0]
+            trail.d[2] = trail.q[1]
+            trail.d[3] = trail.q[2]
+            trail.d[4] = trail.q[3]
+            trail.d[5] = trail.q[4]
+            trail.d[6] = trail.q[5]
+            trail.d[7] = trail.q[6]
+            trail.d[8] = trail.q[7]
+            trail.d[9] = trail.q[8]
+            trail.d[10] = trail.q[9]
+            trail.d[11] = trail.q[10]
+            trail.d[12] = trail.q[11]
+            trail.d[13] = trail.q[12]
+            trail.d[14] = trail.q[13]
+            trail.d[15] = trail.q[14]
+            trail.d[16] = trail.q[15]
+            trail.d[17] = trail.q[16]
+            trail.d[18] = trail.q[17]
+            trail.d[19] = trail.q[18]
+            trail.d[20] = trail.q[19]
+            trail.d[21] = trail.q[20]
+            trail.d[22] = trail.q[21]
+        }
+
+        // ---------------- fading tail ----------------
+        // pwm cycles 0-63 (~1.5MHz); tail LED i is on for its first N slots,
+        // so LEDs farther from the head look dimmer. Brightness out of 64:
+        // 40, 34, 29, 25, 21, 18, 15, 13, 11, 9, 8, 7, 6, 5, 4, 3, 3, 3, 2, 2, 2, 1, 1
+        pwm.d = pwm.q + 1
+
+        // which tail LEDs are in use, registered separately from the PWM compare
+        tail_gt.d[0] = tail.q > 0
+        tail_gt.d[1] = tail.q > 1
+        tail_gt.d[2] = tail.q > 2
+        tail_gt.d[3] = tail.q > 3
+        tail_gt.d[4] = tail.q > 4
+        tail_gt.d[5] = tail.q > 5
+        tail_gt.d[6] = tail.q > 6
+        tail_gt.d[7] = tail.q > 7
+        tail_gt.d[8] = tail.q > 8
+        tail_gt.d[9] = tail.q > 9
+        tail_gt.d[10] = tail.q > 10
+        tail_gt.d[11] = tail.q > 11
+        tail_gt.d[12] = tail.q > 12
+        tail_gt.d[13] = tail.q > 13
+        tail_gt.d[14] = tail.q > 14
+        tail_gt.d[15] = tail.q > 15
+        tail_gt.d[16] = tail.q > 16
+        tail_gt.d[17] = tail.q > 17
+        tail_gt.d[18] = tail.q > 18
+        tail_gt.d[19] = tail.q > 19
+        tail_gt.d[20] = tail.q > 20
+        tail_gt.d[21] = tail.q > 21
+        tail_gt.d[22] = tail.q > 22
+
+        lit.d[0] = tail_gt.q[0] && pwm.q < 40
+        lit.d[1] = tail_gt.q[1] && pwm.q < 34
+        lit.d[2] = tail_gt.q[2] && pwm.q < 29
+        lit.d[3] = tail_gt.q[3] && pwm.q < 25
+        lit.d[4] = tail_gt.q[4] && pwm.q < 21
+        lit.d[5] = tail_gt.q[5] && pwm.q < 18
+        lit.d[6] = tail_gt.q[6] && pwm.q < 15
+        lit.d[7] = tail_gt.q[7] && pwm.q < 13
+        lit.d[8] = tail_gt.q[8] && pwm.q < 11
+        lit.d[9] = tail_gt.q[9] && pwm.q < 9
+        lit.d[10] = tail_gt.q[10] && pwm.q < 8
+        lit.d[11] = tail_gt.q[11] && pwm.q < 7
+        lit.d[12] = tail_gt.q[12] && pwm.q < 6
+        lit.d[13] = tail_gt.q[13] && pwm.q < 5
+        lit.d[14] = tail_gt.q[14] && pwm.q < 4
+        lit.d[15] = tail_gt.q[15] && pwm.q < 3
+        lit.d[16] = tail_gt.q[16] && pwm.q < 3
+        lit.d[17] = tail_gt.q[17] && pwm.q < 3
+        lit.d[18] = tail_gt.q[18] && pwm.q < 2
+        lit.d[19] = tail_gt.q[19] && pwm.q < 2
+        lit.d[20] = tail_gt.q[20] && pwm.q < 2
+        lit.d[21] = tail_gt.q[21] && pwm.q < 1
+        lit.d[22] = tail_gt.q[22] && pwm.q < 1
+
+        glow = chase.q          // head is always full brightness
+        if (lit.q[0]) glow = glow | trail.q[0]
+        if (lit.q[1]) glow = glow | trail.q[1]
+        if (lit.q[2]) glow = glow | trail.q[2]
+        if (lit.q[3]) glow = glow | trail.q[3]
+        if (lit.q[4]) glow = glow | trail.q[4]
+        if (lit.q[5]) glow = glow | trail.q[5]
+        if (lit.q[6]) glow = glow | trail.q[6]
+        if (lit.q[7]) glow = glow | trail.q[7]
+        if (lit.q[8]) glow = glow | trail.q[8]
+        if (lit.q[9]) glow = glow | trail.q[9]
+        if (lit.q[10]) glow = glow | trail.q[10]
+        if (lit.q[11]) glow = glow | trail.q[11]
+        if (lit.q[12]) glow = glow | trail.q[12]
+        if (lit.q[13]) glow = glow | trail.q[13]
+        if (lit.q[14]) glow = glow | trail.q[14]
+        if (lit.q[15]) glow = glow | trail.q[15]
+        if (lit.q[16]) glow = glow | trail.q[16]
+        if (lit.q[17]) glow = glow | trail.q[17]
+        if (lit.q[18]) glow = glow | trail.q[18]
+        if (lit.q[19]) glow = glow | trail.q[19]
+        if (lit.q[20]) glow = glow | trail.q[20]
+        if (lit.q[21]) glow = glow | trail.q[21]
+        if (lit.q[22]) glow = glow | trail.q[22]
+        glow_q.d = glow
+
+        io_led[0] = glow_q.q[7:0]   // connect the chase to the Io LEDs
+        io_led[1] = glow_q.q[15:8]
+        io_led[2] = glow_q.q[23:16]
+
+        // ---------------- display ----------------
+        // tail length on the left two digits, speed on the right two,
+        // with leading zeros blanked
+        if (tail.q >= 20) {
+            tail_tens = 2
+            tail_ones = tail.q - 20
+        } else {
+            if (tail.q >= 10) {
+                tail_tens = 1
+                tail_ones = tail.q - 10
+            } else {
+                tail_tens = BLANK
+                tail_ones = tail.q[3:0]
+            }
+        }
+
+        // one digit at a time, ~655us each
+        case (tick_ctr.q[7:6]) {
+            0: digit_seg.char = speed_ones.q
+            1: digit_seg.char = speed_tens.q == 0 ? BLANK : speed_tens.q
+            2: digit_seg.char = tail_ones
+            default: digit_seg.char = tail_tens
+        }
+
+        case (tick_ctr.q[7:6]) {
+            0: io_select = ~4b0001  // rightmost digit
+            1: io_select = ~4b0010
+            2: io_select = ~4b0100
+            default: io_select = ~4b1000  // leftmost digit
+        }
+
+        io_segment = ~c{1b0, digit_seg.segs} // segments active low, decimal point off
     }
 }

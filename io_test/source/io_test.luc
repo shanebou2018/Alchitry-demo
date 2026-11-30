@@ -1,0 +1,193 @@
+// Io board test: exercises every button, LED, DIP switch and 7-segment digit.
+//
+//   - Each of the 24 LEDs mirrors the DIP switch directly below it.
+//   - Up / Down choose which DIP bank (0-2) is shown on the display.
+//   - Left / Right move the decimal point across the 4 digits.
+//   - Hold Center for a lamp test: every LED, segment and decimal point on.
+//   - The onboard Cu LEDs show the raw state of the 5 Io buttons.
+//
+// 7-segment display, left to right:
+//   digit 3: selected DIP bank (0, 1 or 2)
+//   digit 2: number of the button being held (0-4), or "-" if none
+//   digit 1: selected bank's switches 7-4, in hex
+//   digit 0: selected bank's switches 3-0, in hex
+
+module alchitry_top (
+    input clk,              // 100MHz clock
+    input rst_n,            // reset button (active low)
+    output led[8],          // 8 user controllable LEDs
+    input usb_rx,           // USB->Serial input
+    output usb_tx,          // USB->Serial output
+    output io_led[3][8],    // LEDs on IO Shield
+    output io_segment[8],   // 7-segment LEDs on IO Shield
+    output io_select[4],    // Digit select on IO Shield
+    input io_button[5],     // 5 buttons on IO Shield
+    input io_dip[3][8]      // DIP switches on IO Shield
+) {
+
+    // where each button sits on the Io board
+    const UP = 0
+    const CENTER = 1
+    const DOWN = 2
+    const LEFT = 3
+    const RIGHT = 4
+
+    // special display character (0-15 are hex digits, anything else is blank)
+    const CHAR_DASH = 17
+
+    sig rst                 // reset signal
+    sig pressed[5]          // debounced button levels (1 while held)
+    sig clicked[5]          // one-cycle pulse when a button is pressed
+    sig held_num[5]         // character for the "which button" digit
+    sig scan[2]             // digit currently being driven
+    sig char[5]             // character to show on that digit
+    sig segs[7]             // segments for that character (bit 0 = a ... bit 6 = g)
+    sig dp                  // decimal point for that digit
+
+    .clk(clk) {
+        // The reset conditioner is used to synchronize the reset signal to the FPGA
+        // clock. This ensures the entire FPGA comes out of reset at the same time.
+        reset_conditioner reset_cond
+
+        // Button debouncing. The stock button_conditioner uses one long 21-bit
+        // counter per button, which is too slow for 100MHz on the Cu's iCE40.
+        // Instead, a shared tick from two short counters samples all 5 buttons
+        // every ~10ms, and a button only changes state when two samples agree.
+        dff btn_sync1[5]        // two-flop synchronizer for the raw buttons
+        dff btn_sync2[5]
+
+        .rst(rst) {
+            dff tick_pre[10]    // counts 1024 clocks
+            dff tick_ctr[10]    // counts 1024 x tick_pre wraps = ~10.5ms
+            dff tick            // one-cycle pulse every ~10.5ms
+            dff last_sample[5]  // button sample from the previous tick
+            dff pressed_q[5]    // debounced button levels
+            dff pressed_prev[5] // last cycle's debounced levels, for press detection
+
+            dff bank[2]         // which DIP bank is shown: 0 to 2
+            dff dp_pos[2]       // which digit has the decimal point
+            dff scan_ctr[18]    // display multiplexing counter
+        }
+    }
+
+    always {
+        reset_cond.in = ~rst_n  // input raw inverted reset signal
+        rst = reset_cond.out    // conditioned reset
+
+        usb_tx = usb_rx         // loop serial port
+
+        // debounce all 5 buttons and turn presses into single-cycle pulses
+        btn_sync1.d = io_button
+        btn_sync2.d = btn_sync1.q
+
+        tick.d = 0
+        tick_pre.d = tick_pre.q + 1
+        if (tick_pre.q == 1023) {
+            tick_ctr.d = tick_ctr.q + 1
+            if (tick_ctr.q == 1023)
+                tick.d = 1
+        }
+
+        if (tick.q) {
+            last_sample.d = btn_sync2.q
+            // each button takes the new sample only if it matches the last one
+            pressed_q.d = (pressed_q.q & (btn_sync2.q | last_sample.q)) |
+                          (btn_sync2.q & last_sample.q)
+        }
+
+        pressed = pressed_q.q
+        pressed_prev.d = pressed_q.q
+        clicked = pressed_q.q & ~pressed_prev.q
+
+        led = c{3b0, io_button} // raw button state on the onboard LEDs
+
+        // Up / Down pick the DIP bank, wrapping around 0-2
+        if (clicked[UP]) {
+            if (bank.q == 2)
+                bank.d = 0
+            else
+                bank.d = bank.q + 1
+        }
+        if (clicked[DOWN]) {
+            if (bank.q == 0)
+                bank.d = 2
+            else
+                bank.d = bank.q - 1
+        }
+
+        // Left / Right move the decimal point (2-bit counter wraps 0-3 by itself)
+        if (clicked[LEFT])
+            dp_pos.d = dp_pos.q + 1
+        if (clicked[RIGHT])
+            dp_pos.d = dp_pos.q - 1
+
+        // which button is held? lowest number wins if several are
+        held_num = CHAR_DASH
+        if (pressed[4])
+            held_num = 4
+        if (pressed[3])
+            held_num = 3
+        if (pressed[2])
+            held_num = 2
+        if (pressed[1])
+            held_num = 1
+        if (pressed[0])
+            held_num = 0
+
+        // LEDs mirror the DIP switches, or all light up during the lamp test
+        io_led = io_dip
+        if (pressed[CENTER]) {
+            io_led[0] = 8hFF
+            io_led[1] = 8hFF
+            io_led[2] = 8hFF
+        }
+
+        // drive one digit at a time, fast enough (~1.5kHz per digit) to look steady
+        scan_ctr.d = scan_ctr.q + 1
+        scan = scan_ctr.q[17:16]
+
+        case (scan) {
+            0: char = c{1b0, io_dip[bank.q][3:0]}
+            1: char = c{1b0, io_dip[bank.q][7:4]}
+            2: char = held_num
+            default: char = c{3b0, bank.q}
+        }
+
+        case (char) {
+            0: segs = 7b0111111
+            1: segs = 7b0000110
+            2: segs = 7b1011011
+            3: segs = 7b1001111
+            4: segs = 7b1100110
+            5: segs = 7b1101101
+            6: segs = 7b1111101
+            7: segs = 7b0000111
+            8: segs = 7b1111111
+            9: segs = 7b1101111
+            10: segs = 7b1110111   // A
+            11: segs = 7b1111100   // b
+            12: segs = 7b0111001   // C
+            13: segs = 7b1011110   // d
+            14: segs = 7b1111001   // E
+            15: segs = 7b1110001   // F
+            CHAR_DASH: segs = 7b1000000
+            default: segs = 7b0000000  // blank
+        }
+
+        dp = scan == dp_pos.q
+
+        if (pressed[CENTER]) {  // lamp test: everything on
+            segs = 7b1111111
+            dp = 1
+        }
+
+        io_segment = ~c{dp, segs}   // segments and decimal point are active low
+
+        case (scan) {               // digit selects are active low too
+            0: io_select = ~4b0001
+            1: io_select = ~4b0010
+            2: io_select = ~4b0100
+            default: io_select = ~4b1000
+        }
+    }
+}

@@ -1,0 +1,5 @@
+# Alchitry Labs build output (bitstreams, synthesis and place-and-route files)
+build/
+
+# Alchitry Labs creates these while a project is open
+.*.lock

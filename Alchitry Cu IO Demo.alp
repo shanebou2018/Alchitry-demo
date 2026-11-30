@@ -2,7 +2,7 @@
     "project": {
         "type": "V1.3",
         "projectName": "Alchitry Cu IO Demo",
-        "board": "Alchitry Cu",
+        "board": "Alchitry Cu V2",
         "sourceFiles": [
             {
                 "file": {
@@ -19,32 +19,14 @@
             },
             {
                 "file": {
-                    "type": "Component",
-                    "path": "Conditioning/button_conditioner.luc"
-                }
-            },
-            {
-                "file": {
-                    "type": "Component",
-                    "path": "Miscellaneous/decoder.luc"
-                }
-            },
-            {
-                "file": {
-                    "type": "Component",
-                    "path": "Miscellaneous/pipeline.luc"
-                }
-            },
-            {
-                "file": {
                     "type": "DiskFile",
                     "path": "source/seven_seg.luc"
                 }
             },
             {
                 "file": {
-                    "type": "Component",
-                    "path": "Pulses/edge_detector.luc"
+                    "type": "DiskFile",
+                    "path": "source/button_repeat.luc"
                 }
             }
         ],
@@ -58,7 +40,7 @@
             {
                 "file": {
                     "type": "Component",
-                    "path": "Constraints/io_v1.acf"
+                    "path": "Constraints/io_v2.acf"
                 }
             }
         ],
