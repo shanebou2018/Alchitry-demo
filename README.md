@@ -85,38 +85,34 @@ The `clock/` folder holds a 12/24-hour clock. Open
 Time comes from the board's 100MHz oscillator, so expect a few seconds of
 drift per day, and the time is lost when the board loses power.
 
-### Setting the clock from your PC
+### Setting the clock from your PC: tray app
 
-With the clock loaded and the board plugged in over USB, run:
+`clock/tray/` holds **Alchitry Clock Tray**, a small Windows app that lives in
+the notification area next to the Windows clock and keeps the board set to
+your PC's time:
 
-```powershell
-powershell -ExecutionPolicy Bypass -File ".\clock\sync-clock.ps1"
-```
+- Every 10 seconds it asks the clock whether its time is set, and syncs it as
+  soon as the clock says it isn't (after being plugged in, or after the reset
+  button). It also re-syncs every 30 minutes.
+- Each sync waits for the start of a second, so the clock lines up to within
+  a few milliseconds, and the time is read back to confirm it.
+- The icon is **green** when synced, **grey** when no board is connected and
+  **orange** if something needs attention (for example a different project is
+  loaded on the board).
+- Right-click it for the current status and board time, **Sync now** (or
+  double-click the icon), **Open log**, **Start with Windows** and **Exit**.
+- It logs to `%LOCALAPPDATA%\AlchitryClockSync\sync.log`.
 
-It finds the board's serial port, waits for the start of the next second and
-sends your PC's time, so the clock lines up to within a few milliseconds.
-Use `-Port COM4` to pick the port yourself.
+Build it with `clock\tray\build.cmd`. It uses the C# compiler that ships with
+Windows, so nothing needs installing, and puts `AlchitryClockTray.exe` in
+`%LOCALAPPDATA%\AlchitryClockSync`. Run that once and tick **Start with
+Windows** in its menu.
 
-With `-Every 30` it keeps running in the background instead: every 10 seconds
-it asks the clock whether its time is set, syncs as soon as the clock says it
-isn't (after being plugged in, or after the reset button), and re-syncs every
-30 minutes. It logs what it does to `%LOCALAPPDATA%\AlchitryClockSync\sync.log`.
+Alchitry Labs can still program the board while the tray app is running,
+since programming uses the board's other USB port.
 
-To start that automatically when you log in to Windows, register it as a
-scheduled task (runs as your user, hidden, no admin needed):
-
-```powershell
-$script = (Resolve-Path ".\clock\sync-clock.ps1").Path
-$action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$script`" -Every 30"
-$trigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
-$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)
-Register-ScheduledTask -TaskName "Alchitry Clock Sync" -Action $action -Trigger $trigger -Settings $settings
-```
-
-Remove it again with `Unregister-ScheduledTask -TaskName "Alchitry Clock Sync"`.
-If the task is running, Alchitry Labs can still program the board, since
-programming uses the board's other USB port.
-
+`clock/sync-clock.ps1` does the same from the command line if you prefer a
+script (`-Every 30` keeps it running in the background).
 The serial commands are simple if you want to use them from another program
 (1,000,000 baud, 8N1):
 
