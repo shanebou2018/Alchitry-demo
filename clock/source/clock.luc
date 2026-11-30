@@ -1,0 +1,337 @@
+// 24-hour clock for the Alchitry Cu V2 + Io V2.
+//
+//   Display:  HH.MM  - the decimal point after the hours blinks once a second
+//   24 LEDs:  a bar that fills up over each minute (seconds indicator)
+//   Cu LEDs:  seconds, as two BCD digits
+//
+//   Up / Down     minutes +1 / -1   (hold to repeat)
+//   Left / Right  hours   +1 / -1   (hold to repeat)
+//   Center        zero the seconds, to sync with another clock
+//   Reset button  back to 12:00:00
+//
+// Time is counted from the board's 100MHz oscillator, so expect a few
+// seconds of drift per day, and the time is lost when power is removed.
+
+module alchitry_top (
+    input clk,              // 100MHz clock
+    input rst_n,            // reset button (active low)
+    output led[8],          // 8 user controllable LEDs
+    input usb_rx,           // USB->Serial input
+    output usb_tx,          // USB->Serial output
+    output io_led[3][8],    // LEDs on IO Shield
+    output io_segment[8],   // 7-segment LEDs on IO Shield
+    output io_select[4],    // Digit select on IO Shield
+    input io_button[5],     // 5 buttons on IO Shield
+    input io_dip[3][8]      // DIP switches on IO Shield
+) {
+
+    // where each button sits on the Io board
+    const UP = 0
+    const CENTER = 1
+    const DOWN = 2
+    const LEFT = 3
+    const RIGHT = 4
+
+    const BLANK = 15        // seven_seg shows nothing for values over 9
+
+    sig rst                 // reset signal
+    sig clicked[5]          // one-cycle pulse when a button is first pressed
+    sig sec_bcd[7]          // seconds as packed BCD, e.g. 7h42 = 42s
+    sig hour_tens[4]        // hours split into decimal digits
+    sig hour_ones[4]
+    sig min_inc             // add a minute this cycle
+    sig min_dec             // subtract a minute this cycle
+    sig hour_inc            // add an hour this cycle
+    sig hour_dec            // subtract an hour this cycle
+    sig dp                  // decimal point for the digit being driven
+
+    .clk(clk) {
+        // The reset conditioner is used to synchronize the reset signal to the FPGA
+        // clock. This ensures the entire FPGA comes out of reset at the same time.
+        reset_conditioner reset_cond
+
+        // Power-on reset. The iCE40 ignores flip-flop initial values and starts
+        // every flip-flop at 0, so reset_conditioner never asserts reset at
+        // power-up. This counter starts at 0 and holds reset for 8 clocks.
+        dff por_ctr[4]
+        dff rst_q               // registered reset
+
+        // Button debouncing: a shared ~10ms tick samples all 5 buttons, and a
+        // button only changes state when two samples in a row agree.
+        dff btn_sync1[5]        // two-flop synchronizer for the raw buttons
+        dff btn_sync2[5]
+
+        dff bar[24]             // registered seconds bar for the LEDs
+
+        .rst(rst) {
+            dff tick_pre[10]    // counts 1024 clocks
+            dff tick_ctr[10]    // counts 1024 x tick_pre wraps = ~10.5ms
+            dff tick            // one-cycle pulse every ~10.5ms
+            dff last_sample[5]  // button sample from the previous tick
+            dff pressed[5]      // debounced button levels
+            dff pressed_prev[5] // last cycle's debounced levels, for press detection
+
+            // hold-to-repeat for the four adjust buttons
+            button_repeat rep_up
+            button_repeat rep_down
+            button_repeat rep_left
+            button_repeat rep_right
+
+            // ---- 1 second timebase: 100MHz / 10000 / 10000 ----
+            dff div_a[14]       // 0-9999, wraps 10000 times a second
+            dff div_b[14]       // 0-9999, counts div_a wraps
+            dff a_wrap          // div_a is at 9999 this cycle
+            dff b_wrap          // div_b is at 9999
+            dff sec_pulse       // one-cycle pulse once a second
+            dff first_half      // in the first half of the current second
+
+            // ---- the time ----
+            dff sec_tens[3]
+            dff sec_ones[4]
+            dff min_tens[3]
+            dff min_ones[4]
+            dff hour[5](#INIT(12))      // 0-23
+            dff min_carry       // seconds rolled over: add a minute next cycle
+            dff hour_carry      // minutes rolled over: add an hour next cycle
+            dff min_inc_q       // registered "add a minute" request
+            dff min_dec_q       // registered "subtract a minute" request
+            dff min_from_clock  // that minute request came from the running clock
+            dff hour_inc_q      // registered "add an hour" request
+            dff hour_dec_q      // registered "subtract an hour" request
+
+            // digit limit checks, registered a cycle early to keep the
+            // count logic short (values change at most every ~30ms)
+            dff sec_ones_9
+            dff sec_tens_5
+            dff min_ones_9
+            dff min_tens_5
+            dff min_ones_0
+            dff min_tens_0
+            dff hour_23
+            dff hour_0
+        }
+    }
+
+    seven_seg digit_seg     // turns a 0-9 value into segments
+
+    always {
+        reset_cond.in = ~rst_n  // input raw inverted reset signal
+        if (!por_ctr.q[3])
+            por_ctr.d = por_ctr.q + 1
+        rst_q.d = reset_cond.out | !por_ctr.q[3] // reset button, or still powering up
+        rst = rst_q.q
+
+        usb_tx = usb_rx         // loop serial port
+
+        // ---------------- buttons ----------------
+        btn_sync1.d = io_button
+        btn_sync2.d = btn_sync1.q
+
+        tick.d = 0
+        tick_pre.d = tick_pre.q + 1
+        if (tick_pre.q == 1023) {
+            tick_ctr.d = tick_ctr.q + 1
+            if (tick_ctr.q == 1023)
+                tick.d = 1
+        }
+
+        if (tick.q) {
+            last_sample.d = btn_sync2.q
+            // each button takes the new sample only if it matches the last one
+            pressed.d = (pressed.q & (btn_sync2.q | last_sample.q)) |
+                        (btn_sync2.q & last_sample.q)
+        }
+
+        pressed_prev.d = pressed.q
+        clicked = pressed.q & ~pressed_prev.q
+
+        rep_up.pressed = pressed.q[UP]
+        rep_down.pressed = pressed.q[DOWN]
+        rep_left.pressed = pressed.q[LEFT]
+        rep_right.pressed = pressed.q[RIGHT]
+        rep_up.tick = tick.q
+        rep_down.tick = tick.q
+        rep_left.tick = tick.q
+        rep_right.tick = tick.q
+
+        // ---------------- 1 second timebase ----------------
+        a_wrap.d = div_a.q == 9998          // true while div_a is 9999
+        if (a_wrap.q)
+            div_a.d = 0
+        else
+            div_a.d = div_a.q + 1
+
+        b_wrap.d = div_b.q == 9999          // div_b only changes every 10000 clocks
+        if (a_wrap.q) {
+            if (b_wrap.q)
+                div_b.d = 0
+            else
+                div_b.d = div_b.q + 1
+        }
+
+        sec_pulse.d = a_wrap.q && b_wrap.q
+        first_half.d = div_b.q < 5000
+
+        // ---------------- limit flags ----------------
+        sec_ones_9.d = sec_ones.q == 9
+        sec_tens_5.d = sec_tens.q == 5
+        min_ones_9.d = min_ones.q == 9
+        min_tens_5.d = min_tens.q == 5
+        min_ones_0.d = min_ones.q == 0
+        min_tens_0.d = min_tens.q == 0
+        hour_23.d = hour.q == 23
+        hour_0.d = hour.q == 0
+
+        // ---------------- seconds ----------------
+        min_carry.d = 0
+        if (sec_pulse.q) {
+            if (sec_ones_9.q) {
+                sec_ones.d = 0
+                if (sec_tens_5.q) {
+                    sec_tens.d = 0
+                    min_carry.d = 1
+                } else {
+                    sec_tens.d = sec_tens.q + 1
+                }
+            } else {
+                sec_ones.d = sec_ones.q + 1
+            }
+        }
+
+        // Center zeroes the seconds and restarts the current second
+        if (clicked[CENTER]) {
+            sec_tens.d = 0
+            sec_ones.d = 0
+            div_a.d = 0
+            div_b.d = 0
+        }
+
+        // ---------------- minutes ----------------
+        // requests are registered first so the +/-1 logic has a full clock cycle
+        min_inc_q.d = min_carry.q || rep_up.fire
+        min_dec_q.d = rep_down.fire
+        min_from_clock.d = min_carry.q
+        min_inc = min_inc_q.q
+        min_dec = min_dec_q.q
+
+        hour_carry.d = 0
+        if (min_inc) {
+            if (min_ones_9.q) {
+                min_ones.d = 0
+                if (min_tens_5.q) {
+                    min_tens.d = 0
+                    // only the running clock carries into the hours;
+                    // setting the minutes by hand leaves the hour alone
+                    if (min_from_clock.q)
+                        hour_carry.d = 1
+                } else {
+                    min_tens.d = min_tens.q + 1
+                }
+            } else {
+                min_ones.d = min_ones.q + 1
+            }
+        }
+
+        if (min_dec) {
+            if (min_ones_0.q) {
+                min_ones.d = 9
+                if (min_tens_0.q)
+                    min_tens.d = 5
+                else
+                    min_tens.d = min_tens.q - 1
+            } else {
+                min_ones.d = min_ones.q - 1
+            }
+        }
+
+        // ---------------- hours ----------------
+        // requests are registered first so the +/-1 logic has a full clock cycle
+        hour_inc_q.d = hour_carry.q || rep_left.fire
+        hour_dec_q.d = rep_right.fire
+        hour_inc = hour_inc_q.q
+        hour_dec = hour_dec_q.q
+
+        if (hour_inc) {
+            if (hour_23.q)
+                hour.d = 0
+            else
+                hour.d = hour.q + 1
+        }
+
+        if (hour_dec) {
+            if (hour_0.q)
+                hour.d = 23
+            else
+                hour.d = hour.q - 1
+        }
+
+        // ---------------- outputs ----------------
+        sec_bcd = c{sec_tens.q, sec_ones.q}
+
+        led = c{1b0, sec_bcd}   // seconds on the Cu's LEDs, as BCD
+
+        // seconds bar: LED i lights once (i+1)/24 of the minute has passed
+        bar.d[0] = sec_bcd >= 7h02   // 2s
+        bar.d[1] = sec_bcd >= 7h04   // 4s
+        bar.d[2] = sec_bcd >= 7h07   // 7s
+        bar.d[3] = sec_bcd >= 7h09   // 9s
+        bar.d[4] = sec_bcd >= 7h12   // 12s
+        bar.d[5] = sec_bcd >= 7h14   // 14s
+        bar.d[6] = sec_bcd >= 7h17   // 17s
+        bar.d[7] = sec_bcd >= 7h19   // 19s
+        bar.d[8] = sec_bcd >= 7h22   // 22s
+        bar.d[9] = sec_bcd >= 7h24   // 24s
+        bar.d[10] = sec_bcd >= 7h27   // 27s
+        bar.d[11] = sec_bcd >= 7h29   // 29s
+        bar.d[12] = sec_bcd >= 7h32   // 32s
+        bar.d[13] = sec_bcd >= 7h34   // 34s
+        bar.d[14] = sec_bcd >= 7h37   // 37s
+        bar.d[15] = sec_bcd >= 7h39   // 39s
+        bar.d[16] = sec_bcd >= 7h42   // 42s
+        bar.d[17] = sec_bcd >= 7h44   // 44s
+        bar.d[18] = sec_bcd >= 7h47   // 47s
+        bar.d[19] = sec_bcd >= 7h49   // 49s
+        bar.d[20] = sec_bcd >= 7h52   // 52s
+        bar.d[21] = sec_bcd >= 7h54   // 54s
+        bar.d[22] = sec_bcd >= 7h57   // 57s
+        bar.d[23] = sec_bcd >= 7h59   // 59s
+
+        io_led[0] = bar.q[7:0]
+        io_led[1] = bar.q[15:8]
+        io_led[2] = bar.q[23:16]
+
+        // hours as two digits, leading zero blanked
+        if (hour.q >= 20) {
+            hour_tens = 2
+            hour_ones = hour.q - 20
+        } else {
+            if (hour.q >= 10) {
+                hour_tens = 1
+                hour_ones = hour.q - 10
+            } else {
+                hour_tens = BLANK
+                hour_ones = hour.q[3:0]
+            }
+        }
+
+        // one digit at a time, ~655us each: HH.MM
+        dp = 0
+        case (tick_ctr.q[7:6]) {
+            0: digit_seg.char = min_ones.q
+            1: digit_seg.char = c{1b0, min_tens.q}
+            2:
+                digit_seg.char = hour_ones
+                dp = first_half.q       // blinking separator
+            default: digit_seg.char = hour_tens
+        }
+
+        case (tick_ctr.q[7:6]) {
+            0: io_select = ~4b0001  // rightmost digit
+            1: io_select = ~4b0010
+            2: io_select = ~4b0100
+            default: io_select = ~4b1000  // leftmost digit
+        }
+
+        io_segment = ~c{dp, digit_seg.segs} // segments and decimal point are active low
+    }
+}
