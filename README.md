@@ -68,15 +68,18 @@ Its top module lives in `io_test/source/io_test.luc`.
 
 ## Clock project
 
-The `clock/` folder holds a 24-hour clock. Open
+The `clock/` folder holds a 12/24-hour clock. Open
 `clock/Alchitry Cu IO Clock.alp` the same way as the chase demo.
 
 - The display shows **HH.MM**; the decimal point after the hours blinks once
   a second.
+- **Center** switches between 24-hour and 12-hour display. In 12-hour mode
+  the decimal point on the rightmost digit lights for **PM**. The clock
+  starts in 24-hour mode after power-up or reset.
 - The 24 LEDs are a bar that fills up over each minute.
 - The Cu's onboard LEDs show the seconds as two BCD digits.
 - **Up / Down** change the minutes, **Left / Right** change the hours (hold
-  to repeat). **Center** zeroes the seconds so you can sync to another clock.
+  to repeat).
 - The Cu's reset button sets the time back to 12:00:00.
 
 Time comes from the board's 100MHz oscillator, so expect a few seconds of
