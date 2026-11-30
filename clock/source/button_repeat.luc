@@ -1,0 +1,68 @@
+// Turns a debounced button into "fire" pulses with keyboard-style auto-repeat:
+// one pulse right away on press, then after ~0.4s held it repeats every ~84ms,
+// and after ~2s held it speeds up to every ~31ms.
+//
+// Everything is registered (fire comes out one clock after the event) so the
+// logic stays short enough for 100MHz on the Cu's iCE40.
+
+module button_repeat (
+    input clk,
+    input rst,
+    input pressed,          // debounced button level (1 while held)
+    input tick,             // one-cycle pulse every ~10.5ms
+    output fire             // one-cycle pulse per press / repeat
+) {
+    const REPEAT_DELAY = 40     // ticks held before repeating starts (~0.42s)
+    const FAST_AFTER = 190      // ticks held before repeating speeds up (~2s)
+    const SLOW_GAP = 7          // repeat every SLOW_GAP+1 ticks (~84ms)
+    const FAST_GAP = 2          // repeat every FAST_GAP+1 ticks (~31ms)
+
+    .clk(clk) {
+        .rst(rst) {
+            dff prev                // last cycle's button level
+            dff held_ticks[8]       // how long the button has been held (saturates)
+            dff gap_ticks[4]        // ticks since the last repeat
+            dff repeating           // held long enough to start repeating
+            dff fast                // held long enough to repeat quickly
+            dff gap_done            // gap_ticks has reached the current gap
+            dff fire_q              // registered output pulse
+        }
+    }
+
+    always {
+        prev.d = pressed
+
+        // threshold checks, registered so they're ready before the next tick
+        repeating.d = held_ticks.q >= REPEAT_DELAY
+        fast.d = held_ticks.q >= FAST_AFTER
+        if (fast.q)
+            gap_done.d = gap_ticks.q >= FAST_GAP
+        else
+            gap_done.d = gap_ticks.q >= SLOW_GAP
+
+        fire_q.d = 0
+
+        if (pressed && !prev.q) {
+            // new press: fire once and start timing the hold
+            fire_q.d = 1
+            held_ticks.d = 0
+            gap_ticks.d = 0
+        } else {
+            if (pressed && tick) {
+                if (held_ticks.q != 255)
+                    held_ticks.d = held_ticks.q + 1
+
+                if (repeating.q) {
+                    if (gap_done.q) {
+                        fire_q.d = 1
+                        gap_ticks.d = 0
+                    } else {
+                        gap_ticks.d = gap_ticks.q + 1
+                    }
+                }
+            }
+        }
+
+        fire = fire_q.q
+    }
+}
