@@ -92,8 +92,26 @@ powershell -ExecutionPolicy Bypass -File ".\clock\sync-clock.ps1"
 
 It finds the board's serial port, waits for the start of the next second and
 sends your PC's time, so the clock lines up to within a few milliseconds.
-Add `-Every 30` to keep it running and re-sync every 30 minutes, or
-`-Port COM4` to pick the port yourself.
+Use `-Port COM4` to pick the port yourself.
+
+With `-Every 30` it keeps running in the background instead: it checks for
+the board once a minute, syncs as soon as the board is plugged in, and
+re-syncs every 30 minutes while it stays plugged in.
+
+To start that automatically when you log in to Windows, register it as a
+scheduled task (runs as your user, hidden, no admin needed):
+
+```powershell
+$script = (Resolve-Path ".\clock\sync-clock.ps1").Path
+$action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$script`" -Every 30"
+$trigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
+Register-ScheduledTask -TaskName "Alchitry Clock Sync" -Action $action -Trigger $trigger -Settings $settings
+```
+
+Remove it again with `Unregister-ScheduledTask -TaskName "Alchitry Clock Sync"`.
+If the task is running, Alchitry Labs can still program the board, since
+programming uses the board's other USB port.
 
 The message format is simple if you want to send it from another program:
 `T` + `HHMMSS` + newline (for example `T143005`) at 1,000,000 baud, 8N1.
