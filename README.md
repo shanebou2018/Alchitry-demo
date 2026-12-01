@@ -108,6 +108,13 @@ Windows, so nothing needs installing, and puts `AlchitryClockTray.exe` in
 `%LOCALAPPDATA%\AlchitryClockSync`. Run that once and tick **Start with
 Windows** in its menu.
 
+**Start with Windows** creates a Task Scheduler task, "Alchitry Clock Tray",
+for your user (no admin needed). It starts the app 30 seconds after you sign
+in and whenever you unlock the PC (if it isn't already running), and retries
+if it fails to start. Earlier versions used the registry Run list, which only
+tries once at sign-in and was missed after a Windows Update restart; the app
+moves an old Run entry over to the task automatically.
+
 Alchitry Labs can still program the board while the tray app is running,
 since programming uses the board's other USB port.
 

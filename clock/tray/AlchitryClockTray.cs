@@ -89,6 +89,13 @@ class TrayApp : ApplicationContext
         syncItem.Font = new Font(syncItem.Font, FontStyle.Bold);
         var logItem = new ToolStripMenuItem("Open log", null, delegate { OpenLog(); });
         startupItem = new ToolStripMenuItem("Start with Windows", null, delegate { ToggleStartup(); });
+        if (LegacyRunEntryExists())
+        {
+            // move an older registry Run entry over to the startup task
+            Log(EnableStartup() ? "Moved Start with Windows to a startup task"
+                                : "Couldn't create the startup task");
+            RemoveLegacyRunEntry();
+        }
         startupItem.Checked = StartupEnabled();
         var exitItem = new ToolStripMenuItem("Exit", null, delegate { ExitThread(); });
 
@@ -295,7 +302,108 @@ class TrayApp : ApplicationContext
         Process.Start("notepad.exe", "\"" + logPath + "\"");
     }
 
+    // ---------------- start with Windows ----------------
+    // A Task Scheduler task for this user (no admin needed) that starts the
+    // app 30s after sign-in and whenever the PC is unlocked, and retries if
+    // it fails to start. More reliable than the registry Run list, which only
+    // tries once at sign-in (and was missed after a Windows Update restart).
+
+    const string TaskName = "Alchitry Clock Tray";
+
+    static int Schtasks(string args)
+    {
+        var psi = new ProcessStartInfo("schtasks.exe", args)
+        {
+            CreateNoWindow = true,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        };
+        using (var p = Process.Start(psi))
+        {
+            p.StandardOutput.ReadToEnd();
+            p.StandardError.ReadToEnd();
+            p.WaitForExit();
+            return p.ExitCode;
+        }
+    }
+
     static bool StartupEnabled()
+    {
+        return Schtasks("/Query /TN \"" + TaskName + "\"") == 0;
+    }
+
+    static bool EnableStartup()
+    {
+        string user = Environment.UserDomainName + "\\" + Environment.UserName;
+        string exe = Application.ExecutablePath;
+        string xml =
+@"<?xml version=""1.0"" encoding=""UTF-16""?>
+<Task version=""1.2"" xmlns=""http://schemas.microsoft.com/windows/2004/02/mit/task"">
+  <RegistrationInfo>
+    <Description>Starts Alchitry Clock Tray, which keeps the Alchitry Cu clock set to this PC's time.</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <UserId>" + SecurityElement(user) + @"</UserId>
+      <Delay>PT30S</Delay>
+    </LogonTrigger>
+    <SessionStateChangeTrigger>
+      <Enabled>true</Enabled>
+      <StateChange>SessionUnlock</StateChange>
+      <UserId>" + SecurityElement(user) + @"</UserId>
+    </SessionStateChangeTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id=""Author"">
+      <UserId>" + SecurityElement(user) + @"</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <RestartOnFailure>
+      <Interval>PT1M</Interval>
+      <Count>10</Count>
+    </RestartOnFailure>
+  </Settings>
+  <Actions Context=""Author"">
+    <Exec>
+      <Command>" + SecurityElement(exe) + @"</Command>
+    </Exec>
+  </Actions>
+</Task>";
+        string tmp = Path.Combine(Path.GetTempPath(), "AlchitryClockTray-task.xml");
+        File.WriteAllText(tmp, xml, System.Text.Encoding.Unicode);
+        try
+        {
+            return Schtasks("/Create /TN \"" + TaskName + "\" /XML \"" + tmp + "\" /F") == 0;
+        }
+        finally
+        {
+            try { File.Delete(tmp); } catch { }
+        }
+    }
+
+    static string SecurityElement(string s)
+    {
+        return System.Security.SecurityElement.Escape(s);
+    }
+
+    static void RemoveLegacyRunEntry()
+    {
+        // earlier versions used the registry Run list
+        using (var key = Registry.CurrentUser.OpenSubKey(RunKey, true))
+            if (key != null && key.GetValue(RunName) != null) key.DeleteValue(RunName, false);
+    }
+
+    static bool LegacyRunEntryExists()
     {
         using (var key = Registry.CurrentUser.OpenSubKey(RunKey))
             return key != null && key.GetValue(RunName) != null;
@@ -303,11 +411,20 @@ class TrayApp : ApplicationContext
 
     void ToggleStartup()
     {
-        using (var key = Registry.CurrentUser.CreateSubKey(RunKey))
+        if (StartupEnabled())
         {
-            if (StartupEnabled()) key.DeleteValue(RunName, false);
-            else key.SetValue(RunName, "\"" + Application.ExecutablePath + "\"");
+            Schtasks("/Delete /TN \"" + TaskName + "\" /F");
+            Log("Start with Windows turned off");
         }
+        else if (EnableStartup())
+        {
+            Log("Start with Windows turned on");
+        }
+        else
+        {
+            Log("Couldn't create the startup task");
+        }
+        RemoveLegacyRunEntry();
         startupItem.Checked = StartupEnabled();
     }
 
